@@ -1174,6 +1174,15 @@ EXPORT_SYMBOL_GPL(xpon_report_omcc);
 #define XPON_REGWD_MIN_S	120
 #define XPON_REGWD_MAX_S	960
 
+/*
+ * Restarting the PON repeats the BoB timing calibration, which drives the
+ * transmitter before the OLT has granted anything. Off by default here so
+ * that it never happens on a live fibre without being asked for.
+ */
+static bool xpon_regwd_restart;
+module_param_named(regwd_restart, xpon_regwd_restart, bool, 0644);
+MODULE_PARM_DESC(regwd_restart, "Restart the PON when it sees light but does not register");
+
 static void xpon_regwd_work(struct work_struct *work)
 {
 	struct xpon_device *xpon = container_of(to_delayed_work(work),
@@ -1210,7 +1219,7 @@ static void xpon_regwd_work(struct work_struct *work)
 		xpon->regwd_stuck_s += XPON_REGWD_POLL_S;
 	}
 
-	if (xpon->regwd_stuck_s >= xpon->regwd_limit_s) {
+	if (xpon_regwd_restart && xpon->regwd_stuck_s >= xpon->regwd_limit_s) {
 		mutex_lock(&xpon->mode_lock);
 		/* it may have registered or been stopped while we waited */
 		spin_lock_irqsave(&xpon->state_lock, flags);
