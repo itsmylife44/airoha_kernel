@@ -5,6 +5,7 @@
  * into net/xpon (T-CONT, GEM, UNIs, and ANI/UNI HW offload rules).
  */
 
+#include <linux/moduleparam.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
@@ -14,6 +15,13 @@
 #include <linux/unaligned.h>
 
 #include "internal.h"
+
+/* Nokia OLTs compare all 20 bytes, space-padded. Some vendor firmware pads
+ * with NUL instead, so allow that too.
+ */
+static bool xpon_equip_pad_space = true;
+module_param_named(equip_pad_space, xpon_equip_pad_space, bool, 0644);
+MODULE_PARM_DESC(equip_pad_space, "Pad the ONU2-G equipment ID with spaces instead of NUL");
 
 /* Convert optical power in nW to millidB relative to 1 mW (0.001 dBm) using
  * a 16-segment integer LUT for 10*log10(1 + k/16), accurate to ~0.002 dB.
@@ -2261,7 +2269,7 @@ void omci_mib_refresh_identity(struct xpon_omci_ctx *ctx)
 		u8 equip[XPON_EQUIP_ID_LEN];
 
 		/* Space-padded, as stock ONUs send it: Nokia OLTs compare all 20 bytes */
-		memset(equip, ' ', sizeof(equip));
+		memset(equip, xpon_equip_pad_space ? ' ' : 0, sizeof(equip));
 		memcpy(equip, id.equipment_id,
 		       strnlen(id.equipment_id, sizeof(equip)));
 		omci_mib_write_attr(obj, 0, equip, sizeof(equip));
