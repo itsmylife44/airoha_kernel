@@ -577,6 +577,59 @@ static int airoha_ppe_debugfs_whnat_show(struct seq_file *m, void *private)
 }
 DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_whnat);
 
+static int airoha_ppe_debugfs_pppoe_show(struct seq_file *m, void *private)
+{
+	struct airoha_ppe *ppe = m->private;
+	int i;
+
+	seq_printf(m, "enabled=%d last_err=%d\n", ppe->pppoe.enabled,
+		   ppe->pppoe.last_err);
+	seq_printf(m, "up:   bound=%u skipped=%u failed=%u\n", ppe->pppoe.bound[0],
+		   ppe->pppoe.skipped[0], ppe->pppoe.failed[0]);
+	seq_printf(m, "down: bound=%u skipped=%u failed=%u\n", ppe->pppoe.bound[1],
+		   ppe->pppoe.skipped[1], ppe->pppoe.failed[1]);
+	for (i = 0; i < 128; i++) {
+		u32 val = ppe->pppoe.reason[i >> 6][(i >> 5) & 1][i & 31];
+
+		if (val)
+			seq_printf(m, "%s reason=%02x foe=%d packets=%u\n",
+				   i >> 6 ? "down" : "up", i & 31, (i >> 5) & 1, val);
+	}
+	for (i = 0; i < 2; i++)
+		seq_printf(m, "%s skipped: %*phN\n", i ? "down" : "up",
+			   (int)sizeof(ppe->pppoe.sample[0]), ppe->pppoe.sample[i]);
+
+	return 0;
+}
+
+static int airoha_ppe_debugfs_pppoe_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, airoha_ppe_debugfs_pppoe_show, inode->i_private);
+}
+
+static ssize_t airoha_ppe_debugfs_pppoe_write(struct file *file, const char __user *buf,
+					      size_t count, loff_t *ppos)
+{
+	struct seq_file *m = file->private_data;
+	u8 enable;
+	int err;
+
+	err = kstrtou8_from_user(buf, count, 0, &enable);
+	if (!err)
+		err = airoha_ppe_pppoe_set(m->private, enable);
+
+	return err ? err : count;
+}
+
+static const struct file_operations airoha_ppe_debugfs_pppoe_fops = {
+	.owner = THIS_MODULE,
+	.open = airoha_ppe_debugfs_pppoe_open,
+	.read = seq_read,
+	.write = airoha_ppe_debugfs_pppoe_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
 {
 	struct dentry *dir;
@@ -599,6 +652,8 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
 			    &airoha_ppe_debugfs_flows_fops);
 	debugfs_create_file("regs", 0444, dir, priv,
 			    &airoha_ppe_debugfs_regs_fops);
+	debugfs_create_file("pppoe_bridge", 0600, dir, priv,
+			    &airoha_ppe_debugfs_pppoe_fops);
 	debugfs_create_file("whnat", 0444, dir, priv,
 			    &airoha_ppe_debugfs_whnat_fops);
 

@@ -2632,6 +2632,11 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 			 FIELD_GET(EN7523_QDMA_ETH_RXMSG_CRSN_MASK, msg1) :
 			 FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
 
+		if (airoha_is(eth, 7523) && eth->ppe &&
+		    READ_ONCE(eth->ppe->pppoe.enabled))
+			eth->ppe->pppoe.reason[dev->port->id == AIROHA_GDM2_IDX]
+				[airoha_qdma_foe_entry_is_valid(eth, hash)][reason & 31]++;
+
 		if (airoha_qdma_foe_entry_is_valid(eth, hash))
 			skb_set_hash(q->skb, jhash_1word(hash, 0),
 				     PKT_HASH_TYPE_L4);

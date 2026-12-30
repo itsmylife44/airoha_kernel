@@ -1484,6 +1484,21 @@ struct airoha_ppe {
 	 */
 	bool offload_setup_done;
 
+	/* EN7523 transparent PPPoE bridge offload, protected by ppe_lock.
+	 * Counters are indexed by direction: 0 = upstream, 1 = downstream.
+	 */
+	struct {
+		u8 enabled;
+		int last_err;
+		unsigned long *map;
+		u32 bound[2];
+		u32 skipped[2];
+		u32 failed[2];
+		/* Packets by CPU reason, with and without a FOE index. */
+		u32 reason[2][2][32];
+		u8 sample[2][64];
+	} pppoe;
+
 	/* Protected by ppe_lock; one TCP connection per LRO queue. */
 	struct airoha_ppe_lro_entry
 		lro[AIROHA_MAX_NUM_QDMA][EN7523_AIROHA_MAX_NUM_LRO_QUEUES];
@@ -1900,6 +1915,9 @@ int airoha_ppe_debugfs_get_flows(struct airoha_ppe *ppe,
 				 struct airoha_ppe_flow_snapshot **snapshot,
 				 u32 *count);
 int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+/* airoha_ppe_pppoe_set() modes: 0 = off, 1 = bridge, 2 = LAN loop on the bench */
+#define AIROHA_PPE_BRIDGE_BENCH	2
+int airoha_ppe_pppoe_set(struct airoha_ppe *ppe, u8 enable);
 #else
 static inline int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
 {

@@ -6,6 +6,7 @@
 
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
+#include <linux/if_pppox.h>
 #include <linux/ip.h>
 #include <linux/if_vlan.h>
 #include <linux/ipv6.h>
@@ -169,12 +170,15 @@ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe)
 	return sram_num_entries + PPE_DRAM_NUM_ENTRIES;
 }
 
+/* EN7523 and AN7552 share the 80-byte L2 bridge entry: the learned ingress key
+ * comes first, DATA/IB2 sit in words 10 and 11, and the egress tags follow.
+ */
 static void airoha_ppe_foe_decode_entry(struct airoha_eth *eth,
 					struct airoha_foe_entry *entry)
 {
 	struct an7552_foe_bridge br;
 
-	if (!airoha_is(eth, 7552) ||
+	if (!airoha_is(eth, 7523, 7552) ||
 	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) !=
 	    PPE_PKT_TYPE_BRIDGE)
 		return;
@@ -209,7 +213,7 @@ static void airoha_ppe_foe_encode_entry(struct airoha_eth *eth,
 	struct an7552_foe_bridge *hw = &dst->an7552_bridge;
 
 	*dst = *entry;
-	if (!airoha_is(eth, 7552) ||
+	if (!airoha_is(eth, 7523, 7552) ||
 	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1) !=
 	    PPE_PKT_TYPE_BRIDGE)
 		return;
@@ -220,11 +224,19 @@ static void airoha_ppe_foe_encode_entry(struct airoha_eth *eth,
 	    PPE_PKT_TYPE_BRIDGE)
 		memcpy(hw, &old->an7552_bridge,
 		       offsetof(struct an7552_foe_bridge, data));
-	hw->dest_mac_hi = br->dest_mac_hi;
-	hw->vlan_dest_mac_lo &= ~AIROHA_FOE_L2_DMAC_LO;
-	hw->vlan_dest_mac_lo |= FIELD_PREP(AIROHA_FOE_L2_DMAC_LO, br->dest_mac_lo);
-	hw->src_mac_hi = (u32)br->src_mac_hi << 16 | br->src_mac_lo >> 16;
-	hw->src_mac_lo = FIELD_PREP(AIROHA_FOE_L2_SMAC_LO, br->src_mac_lo);
+	/* A slot EN7523 has just learned already holds the exact key. */
+	if (!airoha_is(eth, 7523) ||
+	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, old->ib1) !=
+	    PPE_PKT_TYPE_BRIDGE ||
+	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, old->ib1) !=
+	    AIROHA_FOE_STATE_UNBIND) {
+		hw->dest_mac_hi = br->dest_mac_hi;
+		hw->vlan_dest_mac_lo &= ~AIROHA_FOE_L2_DMAC_LO;
+		hw->vlan_dest_mac_lo |= FIELD_PREP(AIROHA_FOE_L2_DMAC_LO,
+						   br->dest_mac_lo);
+		hw->src_mac_hi = (u32)br->src_mac_hi << 16 | br->src_mac_lo >> 16;
+		hw->src_mac_lo = FIELD_PREP(AIROHA_FOE_L2_SMAC_LO, br->src_mac_lo);
+	}
 	hw->data = br->data;
 	hw->ib2 = br->ib2;
 	hw->vlan1_etype = FIELD_PREP(AIROHA_FOE_L2_VLAN1, br->l2.common.vlan1) |
@@ -601,10 +613,11 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
 				      PPE_TB_CFG_AGE_UNBIND_MASK |
 				      PPE_TB_CFG_AGE_NON_L4_MASK);
 
-		/* The bind limits reset to zero, which keeps the AN7552 PPE
-		 * from learning any entry. Use the AN7552 SDK values.
+		/* The bind limits reset to zero, which keeps the PPE from
+		 * learning any entry. The AN7552 SDK and the EN7523 vendor
+		 * hw_nat module program the same values.
 		 */
-		if (airoha_is(eth, 7552)) {
+		if (airoha_is(eth, 7523, 7552)) {
 			airoha_fe_wr(eth, REG_PPE_BIND_LIMIT0(i),
 				     FIELD_PREP(PPE_BIND_LIMIT0_HALF_MASK, 4000) |
 				     FIELD_PREP(PPE_BIND_LIMIT0_QUARTER_MASK, 4000));
@@ -3466,6 +3479,240 @@ airoha_ppe_find_pending_flow_by_skb(struct airoha_ppe *ppe, struct sk_buff *skb,
 	return NULL;
 }
 
+/* Transparent forwarding between the GPON port and a LAN port of the same
+ * two-port bridge. The router behind the ONT owns the WAN session, so no
+ * conntrack or TC flow exists here. Frames sent to a foreign MAC address are
+ * looked up by the PPE as L2 bridge entries (MAC addresses, VLAN, EtherType
+ * and DSCP), never by their IP tuple: bind the bridge entry the hardware has
+ * learned and only add the egress port and the translated VLAN tag.
+ */
+static void airoha_ppe_pppoe_flush_locked(struct airoha_ppe *ppe)
+{
+	u32 num = airoha_ppe_get_total_num_entries(ppe), i;
+
+	lockdep_assert_held(&ppe_lock);
+
+	if (!ppe->pppoe.map)
+		return;
+
+	for_each_set_bit(i, ppe->pppoe.map, num) {
+		struct airoha_foe_entry inv = {};
+
+		airoha_ppe_foe_commit_entry(ppe, &inv, i, false);
+		__clear_bit(i, ppe->pppoe.map);
+	}
+}
+
+/* Single 802.1Q tag (none is needed on the bench) and IP or PPPoE payload. */
+static int airoha_ppe_pppoe_parse(struct sk_buff *skb,
+				  const struct airoha_foe_entry *hwe, bool bench,
+				  struct ethhdr *eth, __be16 *tpid, u16 *tci)
+{
+	struct airoha_foe_bridge br = {};
+	struct vlan_ethhdr _vh;
+	const struct vlan_ethhdr *vh;
+	__be16 proto;
+	int tags;
+
+	if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) != AIROHA_FOE_STATE_UNBIND ||
+	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE ||
+	    !skb_mac_header_was_set(skb))
+		return -EPROTONOSUPPORT;
+
+	tags = airoha_ppe_vlan_read(skb, tpid, tci);
+	if (tags == 0 && bench) {
+		*tpid = htons(ETH_P_8021Q);
+		*tci = 100;
+	} else if (tags != 1 || *tpid != htons(ETH_P_8021Q)) {
+		return -EPROTONOSUPPORT;
+	}
+
+	vh = skb_header_pointer(skb, skb_mac_offset(skb), sizeof(_vh), &_vh);
+	if (!vh)
+		return -EINVAL;
+
+	proto = !tags || skb_vlan_tag_present(skb) ? vh->h_vlan_proto :
+						    vh->h_vlan_encapsulated_proto;
+	if (proto != htons(ETH_P_IP) && proto != htons(ETH_P_IPV6) &&
+	    proto != htons(ETH_P_PPP_SES))
+		return -EPROTONOSUPPORT;
+
+	ether_addr_copy(eth->h_dest, vh->h_dest);
+	ether_addr_copy(eth->h_source, vh->h_source);
+	if (!is_valid_ether_addr(eth->h_dest) ||
+	    !is_valid_ether_addr(eth->h_source))
+		return -EPROTONOSUPPORT;
+
+	/* The slot may have been reused since this packet was looked up. */
+	airoha_ppe_foe_set_bridge_addrs(&br, eth);
+	if (br.dest_mac_hi != hwe->bridge.dest_mac_hi ||
+	    br.dest_mac_lo != hwe->bridge.dest_mac_lo ||
+	    br.src_mac_hi != hwe->bridge.src_mac_hi ||
+	    br.src_mac_lo >> 16 != hwe->bridge.src_mac_lo >> 16)
+		return -ESTALE;
+
+	return 0;
+}
+
+/* The other xPON/LAN port of the bridge that owns skb->dev. */
+static struct net_device *airoha_ppe_pppoe_peer(struct airoha_eth *eth,
+						struct net_device *idev, bool from_xpon,
+						const u8 *dest)
+{
+	struct airoha_gdm_dev *pon = airoha_ppe_xpon_port(eth);
+	struct net_device *master, *pon_dev;
+	int i, j;
+
+	if (!pon)
+		return NULL;
+
+	pon_dev = netdev_from_priv(pon);
+	if (from_xpon != (idev == pon_dev))
+		return NULL;
+
+	master = netdev_master_upper_dev_get_rcu(idev);
+	if (!master || !netif_is_bridge_master(master) ||
+	    ether_addr_equal(dest, master->dev_addr))
+		return NULL;
+
+	if (!from_xpon)
+		return netdev_master_upper_dev_get_rcu(pon_dev) == master &&
+		       netif_running(pon_dev) && netif_carrier_ok(pon_dev) ?
+		       pon_dev : NULL;
+
+	for (i = 0; i < eth->soc->max_gdm_ports; i++) {
+		struct airoha_gdm_port *port = eth->ports[i];
+
+		for (j = 0; port && j < ARRAY_SIZE(port->devs); j++) {
+			struct net_device *dev;
+
+			if (!port->devs[j] || port->devs[j] == pon)
+				continue;
+
+			dev = netdev_from_priv(port->devs[j]);
+			if (netdev_master_upper_dev_get_rcu(dev) == master &&
+			    netif_running(dev) && netif_carrier_ok(dev))
+				return dev;
+		}
+	}
+
+	return NULL;
+}
+
+static int airoha_ppe_pppoe_bind(struct airoha_ppe *ppe, struct sk_buff *skb,
+				 const struct airoha_foe_entry *hwe,
+				 u32 sw_idx, u16 gem)
+{
+	bool from_xpon = gem != AIROHA_PPE_RX_GEM_NONE;
+	struct airoha_eth *eth = ppe->eth;
+	struct airoha_flow_table_entry flow = {};
+	struct airoha_ppe_vlan_path *path = &flow.vlan_path;
+	struct airoha_flow_data data = {};
+	struct net_device *odev;
+	bool bench = ppe->pppoe.enabled == AIROHA_PPE_BRIDGE_BENCH;
+	__be16 tpid;
+	u16 tci;
+	int err;
+
+	lockdep_assert_held(&ppe_lock);
+
+	err = airoha_ppe_pppoe_parse(skb, hwe, bench, &data.eth, &tpid, &tci);
+	if (err)
+		return err;
+
+	/* The bench returns LAN frames to the same port, tagged and without fiber. */
+	if (bench)
+		odev = from_xpon ? NULL : skb->dev;
+	else
+		odev = airoha_ppe_pppoe_peer(eth, skb->dev, from_xpon,
+					     data.eth.h_dest);
+	if (!odev)
+		return -ENODEV;
+
+	/* The LAN side always sees the subscriber VLAN, not the wire one. */
+	if (from_xpon) {
+		struct airoha_gdm_dev *pon = airoha_ppe_xpon_port(eth);
+		struct xpon_vlan_config config;
+
+		spin_lock_bh(&pon->xpon_service_lock);
+		err = airoha_xpon_vlan_lookup(&pon->xpon_vlans, tpid, tci, gem,
+					      true, &config);
+		spin_unlock_bh(&pon->xpon_service_lock);
+		if (err < 0 || (err > 0 && config.downstream.drop))
+			return -EACCES;
+		if (err > 0)
+			tci = (tci & ~config.downstream.new_tci_mask) |
+			      config.downstream.new_tci;
+	}
+
+	path->ingress_xpon = from_xpon;
+	path->egress_xpon = !from_xpon && !bench;
+	path->ingress_gem = U16_MAX;
+	path->egress_gem = U16_MAX;
+	path->match_tagged = true;
+	path->match_tpid = tpid;
+	path->match_tci = tci & VLAN_VID_MASK;
+	path->match_mask = VLAN_VID_MASK;
+	path->output_tagged = true;
+	path->output_tpid = tpid;
+	path->output_tci = tci;
+
+	data.vlan.num = 1;
+	data.vlan.hdr[0].id = tci & VLAN_VID_MASK;
+	data.vlan.hdr[0].prio = FIELD_GET(VLAN_PRIO_MASK, tci);
+	data.vlan.hdr[0].proto = tpid;
+
+	err = airoha_ppe_foe_entry_prepare(eth, &flow.data, odev,
+					   PPE_PKT_TYPE_BRIDGE, &data, 0, 0,
+					   path, NULL, NULL);
+	if (err)
+		return err;
+
+	/* The vendor module keeps the learned L4 bit and stores the outer TPID
+	 * in the EtherType field, which xPON egress replaces with the GEM port.
+	 */
+	flow.data.ib1 |= hwe->ib1 & AIROHA_FOE_IB1_BIND_UDP;
+	if (!path->egress_xpon)
+		flow.data.bridge.l2.common.etype = ntohs(tpid);
+
+	err = airoha_ppe_vlan_prepare(ppe, &flow, skb, gem, &flow.data);
+	if (err)
+		return err;
+
+	err = airoha_ppe_foe_commit_entry(ppe, &flow.data, sw_idx, false);
+	if (err)
+		return err;
+
+	__set_bit(sw_idx, ppe->pppoe.map);
+	return 0;
+}
+
+static void airoha_ppe_pppoe_learn(struct airoha_ppe *ppe, struct sk_buff *skb,
+				   const struct airoha_foe_entry *hwe,
+				   u32 sw_idx, u16 gem)
+{
+	bool from_xpon = gem != AIROHA_PPE_RX_GEM_NONE;
+	int err;
+
+	rcu_read_lock();
+	err = airoha_ppe_pppoe_bind(ppe, skb, hwe, sw_idx, gem);
+	rcu_read_unlock();
+
+	if (!err) {
+		ppe->pppoe.bound[from_xpon]++;
+	} else if (err == -EPROTONOSUPPORT) {
+		int off = skb_mac_offset(skb);
+
+		ppe->pppoe.skipped[from_xpon]++;
+		skb_copy_bits(skb, off, ppe->pppoe.sample[from_xpon],
+			      min_t(int, skb->len - off,
+				    sizeof(ppe->pppoe.sample[0])));
+	} else {
+		ppe->pppoe.failed[from_xpon]++;
+		ppe->pppoe.last_err = err;
+	}
+}
+
 static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
 					struct sk_buff *skb,
 					u32 sw_idx, bool rx_wlan, u16 gem)
@@ -3487,6 +3734,11 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
 	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
 	if (state == AIROHA_FOE_STATE_BIND)
 		goto unlock;
+
+	if (READ_ONCE(ppe->pppoe.enabled)) {
+		airoha_ppe_pppoe_learn(ppe, skb, hwe, sw_idx, gem);
+		goto unlock;
+	}
 
 	if (airoha_is(ppe->eth, 7523, 7552)) {
 		/* Match EN7523/AN7552 flows by tuple, using the hardware-learned
@@ -4407,6 +4659,40 @@ static int airoha_ppe_offload_setup(struct airoha_eth *eth)
 
 error_npu_put:
 	eth->ppe_host_ops->npu_put(npu);
+
+	return err;
+}
+
+int airoha_ppe_pppoe_set(struct airoha_ppe *ppe, u8 enable)
+{
+	struct airoha_eth *eth = ppe->eth;
+	int err = 0;
+
+	if (!airoha_is(eth, 7523))
+		return -EOPNOTSUPP;
+	if (enable > AIROHA_PPE_BRIDGE_BENCH)
+		return -EINVAL;
+
+	mutex_lock(&flow_offload_mutex);
+
+	if (enable && !ppe->pppoe.map) {
+		ppe->pppoe.map = devm_bitmap_zalloc(eth->dev,
+						    airoha_ppe_get_total_num_entries(ppe),
+						    GFP_KERNEL);
+		if (!ppe->pppoe.map)
+			err = -ENOMEM;
+	}
+	if (!err && enable && !rcu_access_pointer(eth->npu))
+		err = airoha_ppe_offload_setup(eth);
+
+	if (!err) {
+		spin_lock_bh(&ppe_lock);
+		airoha_ppe_pppoe_flush_locked(ppe);
+		WRITE_ONCE(ppe->pppoe.enabled, enable);
+		spin_unlock_bh(&ppe_lock);
+	}
+
+	mutex_unlock(&flow_offload_mutex);
 
 	return err;
 }
@@ -6362,6 +6648,8 @@ void airoha_ppe_xpon_vlan_update(struct airoha_eth *eth, bool begin)
 	}
 	spin_lock_bh(&ppe_lock);
 	WRITE_ONCE(eth->xpon_vlan_updating, begin);
+	if (begin)
+		airoha_ppe_pppoe_flush_locked(ppe);
 	spin_unlock_bh(&ppe_lock);
 	if (!begin)
 		return;
