@@ -290,6 +290,29 @@ static void en7523_pcs_xsi_serdes_init(struct en7523_pcs_port *port,
 }
 
 /*
+ * Pulse only the XSI clock-domain reset, leaving the PCS setup alone.
+ *
+ * pcs_config() runs while an external PHY may still be (re)starting its own
+ * SerDes. The lane can then report RX sync while every frame is received with
+ * errors, so realign it once the PHY has reported link.
+ */
+static void en7523_pcs_xsi_serdes_retrain(struct en7523_pcs_port *port,
+					  u32 rst_bits)
+{
+	struct en7523_pcs *priv = port->priv;
+	u32 glb = 0;
+
+	if (port->mac)
+		regmap_read(port->mac, 0x0, &glb);
+	regmap_set_bits(priv->scu, EN7523_SCU_RST_CFG, rst_bits);
+	usleep_range(100, 200);
+	regmap_clear_bits(priv->scu, EN7523_SCU_RST_CFG, rst_bits);
+	usleep_range(1000, 2000);
+	if (port->mac)
+		regmap_write(port->mac, 0x0, glb);
+}
+
+/*
  * The USB (SSUSB) serdes that GDM3 rides needs its XSI-MAC/serdes
  * clock-domain reset pulsed before the RX datapath comes up. The vendor
  * sgmii_api_usb0_force_{sgmii,hsgmii}() do this (SCU_RST bits 15+18) around
@@ -626,6 +649,9 @@ static void en7523_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
 
 	if (interface == PHY_INTERFACE_MODE_2500BASEX) {
 		en7523_pcs_set_phya_mode(port, interface);
+		if (port->priv->data->type == EN7523_PCS_PCIE)
+			en7523_pcs_xsi_serdes_retrain(port, port->index ?
+						      0x24000 : 0x12000);
 		return;
 	}
 
