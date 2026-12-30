@@ -314,6 +314,14 @@ static unsigned int airoha_qdma_num_channels(struct airoha_eth *eth, int id)
 
 static int airoha_qdma_rx_ndesc(struct airoha_qdma *qdma, int ring)
 {
+	/*
+	 * EN7523 receives all xPON data on ring 0. The hardware silently drops
+	 * frames once the ring is empty, and 512 descriptors only cover 2.5 ms
+	 * of a 2.5 Gbit/s burst.
+	 */
+	if (airoha_is(qdma->eth, 7523) && !ring)
+		return 2048;
+
 	if (!airoha_shared_irq(qdma->eth))
 		return RX_DSCP_NUM(ring);
 
@@ -2783,7 +2791,8 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
 	if (err)
 		return err;
 
-	err = airoha_qdma_create_page_pool(q, order, shared_irq ? ndesc : 256);
+	err = airoha_qdma_create_page_pool(q, order, shared_irq ? ndesc :
+					   max(256, ndesc / 2));
 	if (err)
 		return err;
 
