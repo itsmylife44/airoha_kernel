@@ -4385,10 +4385,34 @@ airoha_eth_get_gdm_dev(struct airoha_eth *eth, unsigned int id)
 	return port ? port->devs[0] : NULL;
 }
 
+/*
+ * Undo the OMCI upstream VLAN translation on software-forwarded downstream
+ * frames, so pon0 users see the subscriber VID in both directions.  The skb
+ * must start at the Ethernet header.
+ */
+static void airoha_xpon_rx_vlan(struct airoha_gdm_dev *dev,
+				struct sk_buff *skb, u16 wire_id)
+{
+	struct xpon_vlan_config config;
+	int ret;
+
+	if (!airoha_xpon_mode_is_itu(READ_ONCE(dev->xpon_mode)) ||
+	    !READ_ONCE(dev->xpon_vlans.count))
+		return;
+
+	spin_lock_bh(&dev->xpon_service_lock);
+	ret = airoha_xpon_vlan_select(&dev->xpon_vlans, skb, wire_id, true,
+				      &config);
+	spin_unlock_bh(&dev->xpon_service_lock);
+	if (ret > 0)
+		airoha_xpon_vlan_apply(skb, &config.downstream, NULL);
+}
+
 static bool airoha_xpon_receive_data(struct airoha_gdm_dev *dev,
 				     struct sk_buff *skb, u8 channel,
 				     u16 wire_id)
 {
+	airoha_xpon_rx_vlan(dev, skb, wire_id);
 	if (dev->xpon_netlink)
 		return xpon_netdev_rx_data(dev->xpon_netlink, skb, wire_id,
 					   channel);
